@@ -47,9 +47,10 @@ class PacketTests(unittest.TestCase):
         packet = self.build('@then("output is correct")\ndef first(c):\n    pass\n@then("output is correct")\ndef second(c):\n    pass\n')
         self.assertEqual(packet["steps"][0]["match_status"], "ambiguous")
 
-    def test_parameterised_step_remains_unresolved(self):
+    def test_untyped_parameterised_step_captures_value(self):
         packet = self.build('@then("value is {number}")\ndef check(c, number):\n    assert c.value == number\n', text="Then value is 3")
-        self.assertEqual(packet["steps"][0]["match_status"], "unresolved")
+        self.assertEqual(packet["steps"][0]["match_status"], "parameter_candidate")
+        self.assertEqual(packet["steps"][0]["candidates"][0]["parameters"], {"number": "3"})
 
     def test_nested_assertions_not_assigned_to_outer_step(self):
         packet = self.build('@then("output is correct")\ndef check(c):\n    def inner():\n        assert False\n    pass\n')

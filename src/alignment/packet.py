@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import copy
+from .parameters import expand_outline, match_pattern
 
 
 def read_rows(path, expected):
@@ -59,6 +61,26 @@ def parse_steps(text, block):
 
 def build_packet(record, sources):
     raw = record["source_record"]
+    if raw["scenario"]["kind"] == "outline":
+        examples = expand_outline(raw["scenario"]["gherkin"])
+        cases = []
+        for example in examples:
+            expanded = copy.deepcopy(record)
+            expanded["source_record"]["scenario"]["kind"] = "scenario"
+            expanded["source_record"]["scenario"]["gherkin"] = example["gherkin"]
+            case = build_packet(expanded, sources)
+            case["example"] = example
+            case["example_id"] = record["instance_id"] + "#examples-{}-row-{}".format(example["table"], example["row"])
+            case["parent_family_id"] = record["instance_id"]
+            cases.append(case)
+        parent = copy.deepcopy(cases[0])
+        parent["scenario"] = raw["scenario"]
+        parent["steps"] = []
+        parent.pop("example", None)
+        parent.pop("example_id", None)
+        parent["example_cases"] = cases
+        parent["warnings"] = ["Example rows share a parent family and are not independent evaluation cases. Shared assertion dependencies may require broader grouping."]
+        return parent
     linked_ids = record["test_source_ids"]
     if len(linked_ids) != len(set(linked_ids)):
         raise ValueError("Duplicate linked source IDs")
@@ -98,23 +120,34 @@ def build_packet(record, sources):
                     if isinstance(pattern, str):
                         bindings.append((kind, pattern, source, function))
 
-    warnings = ["Matches are static literal candidates within linked files; global Behave registration and matcher configuration are not verified."]
-    if raw["scenario"]["kind"] != "scenario":
-        warnings.append("Scenario Outline examples are not expanded by this command.")
+    warnings = ["Matches are static candidates within linked files; global Behave registration and matcher configuration are not verified."]
+    custom_matcher = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                         and n.func.id in {"use_step_matcher", "register_type"}
+                         for tree in trees.values() for n in ast.walk(tree))
+    if custom_matcher:
+        warnings.append("Local matcher/type configuration detected; parameter matching is disabled.")
     steps = parse_steps(raw["feature"].get("background") or "", "background")
     steps += parse_steps(raw["scenario"]["gherkin"], "scenario")
     packets = []
     for step in steps:
-        candidates = [(source, function) for kind, pattern, source, function in bindings
-                      if kind in {step["kind"], "step"} and pattern == step["text"]
-                      and "<" not in step["text"]]
+        candidates = []
+        for kind, pattern, source, function in bindings:
+            if kind not in {step["kind"], "step"} or "<" in step["text"]:
+                continue
+            parameters = match_pattern(pattern, step["text"])
+            if parameters is None or (parameters and custom_matcher):
+                continue
+            candidates.append((source, function, pattern, parameters))
         entry = dict(step, match_status="unresolved", candidates=[])
         if len(candidates) == 1:
-            entry["match_status"] = "literal_candidate"
+            entry["match_status"] = "parameter_candidate" if candidates[0][3] else "literal_candidate"
         elif len(candidates) > 1:
             entry["match_status"] = "ambiguous"
-        for source, function in candidates:
+        for source, function, pattern, parameters in candidates:
             evidence = function_evidence(source, function)
+            evidence["step_pattern"] = pattern
+            evidence["parameters"] = parameters
+            evidence["parameter_conversion"] = "Captured strings only; conversions in source are not executed"
             helpers, unresolved = [], []
             tree = trees[source["source_id"]]
             imports = {}
@@ -167,6 +200,13 @@ def build_packet(record, sources):
 
 
 def render_markdown(packet):
+    if "example_cases" in packet:
+        sections = ["# Scenario Outline evidence packet", "", packet["instance_id"], "",
+                    "Examples share one parent family; they are not independent samples.", ""]
+        for case in packet["example_cases"]:
+            sections += ["## " + case["example_id"], "", "Example values: " + json.dumps(case["example"]["values"]),
+                         "", render_markdown(case)]
+        return "\n".join(sections)
     lines = ["# Scenario evidence packet", "", packet["instance_id"], "",
              "Static source inspection only. Human labels are blank. No upstream tests were executed.",
              "", "## Feature context", "", packet["feature"].get("title", ""), "",
@@ -179,6 +219,7 @@ def render_markdown(packet):
         for candidate in step["candidates"]:
             source = candidate["source"]
             lines += ["Function: " + candidate["function"], "",
+                      "Captured parameters: " + json.dumps(candidate.get("parameters", {})), "",
                       "Source: {} lines {} to {}".format(source["path"], source["start_line"], source["end_line"]),
                       "", "```python", source["text"], "```", "",
                       "Direct assert statements: " + str(len(candidate["assertions"])),
@@ -221,10 +262,15 @@ def create_packet(data_dir, instance_id, output):
     finally:
         if staging.exists():
             shutil.rmtree(staging)
-    candidates = [c for step in packet["steps"] for c in step["candidates"]]
+    cases = packet.get("example_cases", [packet])
+    steps = [step for case in cases for step in case["steps"]]
+    candidates = [c for step in steps for c in step["candidates"]]
     return {"status": "packet_created", "instance_id": instance_id,
-            "steps": len(packet["steps"]),
-            "literal_candidate_steps": sum(s["match_status"] == "literal_candidate" for s in packet["steps"]),
+            "example_cases": len(packet.get("example_cases", [])),
+            "steps": len(steps),
+            "literal_candidate_steps": sum(s["match_status"] == "literal_candidate" for s in steps),
+            "parameter_candidate_steps": sum(s["match_status"] == "parameter_candidate" for s in steps),
+            "unresolved_or_ambiguous_steps": sum(s["match_status"] in {"unresolved", "ambiguous"} for s in steps),
             "direct_assertions": sum(len(c["assertions"]) for c in candidates),
             "helper_candidates": sum(len(c["helper_candidates"]) for c in candidates),
             "human_review_status": "not_labelled", "output": str(output.resolve())}
